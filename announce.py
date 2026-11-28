@@ -174,10 +174,10 @@ def small_jpeg(jpg):
         return None
 
 
-def send_bot_api(name, base, token, chat, jpg, plain_cap, html_cap, link, photo_url="", button=True):
+def send_bot_api(name, base, token, chat, jpg, plain_cap, html_cap, link, photo_url="", button=True, btn_text="مطالعه‌ی مقاله"):
     """تلگرام و بله: عکس + کپشن + دکمه‌ی لینک. زنجیره‌ی جایگزین: آپلود عکس ← آپلود نسخه‌ی کوچک ← ارسال با آدرس عکس ← فقط متن.
     خروجی: (موفق؟، متن خطا یا توضیح)"""
-    markup = json.dumps({"inline_keyboard": [[{"text": "مطالعه‌ی مقاله", "url": link}]]}) if button else None
+    markup = json.dumps({"inline_keyboard": [[{"text": btn_text, "url": link}]]}) if button else None
     use_html = (name == "Telegram")
     cap = html_cap if use_html else plain_cap
     plans = []
