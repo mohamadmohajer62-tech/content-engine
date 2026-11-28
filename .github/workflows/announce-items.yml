@@ -1,0 +1,70 @@
+name: announce-items
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "نوع مورد"
+        type: choice
+        options: [test, product, tool, other]
+        default: test
+      urls:
+        description: "لینک صفحه‌ی تست، محصول یا ابزار در سایت (چند لینک را با کاما یا خط جدید بنویسید؛ حداکثر ۵)"
+        required: true
+      note:
+        description: "متن مقدمه‌ی اختیاری برای بالای توضیح (خالی = فقط توضیح خود صفحه)"
+        required: false
+        default: ""
+      test_owner:
+        description: "1 = آزمایش: فقط به چت شخصی شما (به کانال‌ها نه)"
+        required: false
+        default: "0"
+      force:
+        description: "1 = حتی اگر همین لینک در ۷ روز اخیر ارسال شده"
+        required: false
+        default: "0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: announce-items
+  cancel-in-progress: false
+
+jobs:
+  i:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests pillow
+      - name: Lower MTU (fixes timeouts to the WordPress host)
+        run: |
+          IFACE=$(ip route show default | awk '{print $5}' | head -1)
+          sudo ip link set dev "$IFACE" mtu 1200
+      - name: Send items to channels
+        env:
+          WP_USER: content-bot
+          WP_APP_PASSWORD: ${{ secrets.WP_APP_PASSWORD }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
+          BALE_CHAT_ID: ${{ secrets.BALE_CHAT_ID }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          BALE_CHANNEL_ID: ${{ secrets.BALE_CHANNEL_ID }}
+          EITAA_TOKEN: ${{ secrets.EITAA_TOKEN }}
+          EITAA_CHANNEL_ID: ${{ secrets.EITAA_CHANNEL_ID }}
+          ITEM_KIND: ${{ github.event.inputs.kind }}
+          ITEM_URLS: ${{ github.event.inputs.urls }}
+          ITEM_NOTE: ${{ github.event.inputs.note }}
+          TEST_OWNER: ${{ github.event.inputs.test_owner }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: python broadcast_items.py
+      - name: Save state
+        run: |
+          git config user.name "content-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add announced_items.json || true
+          git diff --cached --quiet || (git commit -m "update announced items" && (git push || (git pull --rebase -q && git push)))
