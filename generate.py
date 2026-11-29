@@ -795,6 +795,137 @@ def pdf_forms():
                 al=esc(ASSESS_URL.replace("https://", "")), cl=esc(CONSULT_URL.replace("https://", "")))
 
 
+# ---------------- چک‌لیست اجرایی پایان مقاله (جایگزین جمع‌بندی) ----------------
+CHK_MARK = "@@MM_CHECKLIST@@"
+CHK_TITLE = "چک‌لیست اجرایی"
+
+
+def parse_checklist(text):
+    intro = grab(text, "INTRO")
+    groups, cur = [], None
+    for line in str(text).splitlines():
+        line = line.strip()
+        m = re.match(r"^G\d+\s*[:：]\s*(.+)$", line)
+        if m:
+            cur = {"title": m.group(1).strip(), "items": []}
+            groups.append(cur)
+            continue
+        m = re.match(r"^[-•*]\s*(.+)$", line)
+        if m and cur is not None:
+            it = re.sub(r"^\[.?\]\s*", "", m.group(1).strip())
+            if 12 <= len(it) <= 190:
+                cur["items"].append(it)
+    groups = [x for x in groups if x["items"]][:3]
+    return intro, groups
+
+
+def gen_checklist(title, kw, parts):
+    """چک‌لیست ۸ تا ۱۰ موردی از روی خود مقاله؛ اگر سه بار درست تولید نشد None برمی‌گرداند (آن‌وقت جمع‌بندی متنی نوشته می‌شود)."""
+    body = plain(" ".join(parts), 6000)
+    prompt = ("""مقاله: «%s» | کلمه‌ی کلیدی: %s
+
+متن مقاله:
+%s
+
+از روی همین مقاله یک «چک‌لیست اجرایی» بساز تا مدیر کسب‌وکار بتواند کارها را یکی‌یکی انجام دهد و تیک بزند.
+قواعد: ۲ یا ۳ گروه (مثلاً «قبل از شروع»، «در حین اجرا»، «بعد از اجرا»)، جمعاً ۸ تا ۱۰ مورد. هر مورد یک اقدام مشخص و قابل انجام، ۸ تا ۲۰ کلمه، بدون شماره و ایموجی، فقط به فارسی و فقط بر پایه‌ی مطالب همین مقاله.
+دقیقاً در این قالب و بدون هیچ توضیح دیگر:
+INTRO: یک جمله‌ی کوتاه که بگوید این چک‌لیست برای چیست
+G1: عنوان گروه
+- مورد
+- مورد
+G2: عنوان گروه
+- مورد""" % (title, kw, body))
+    for attempt in range(3):
+        try:
+            out = ask(prompt, 1400)
+        except SystemExit:
+            return None
+        intro, groups = parse_checklist(out)
+        n = sum(len(x["items"]) for x in groups)
+        alltxt = " ".join([intro] + [i for x in groups for i in x["items"]])
+        if len(groups) >= 2 and 7 <= n <= 14 and latin_ratio(alltxt) <= 0.2:
+            return intro or "هر مورد را که انجام دادید تیک بزنید.", groups
+        print("Checklist attempt %d rejected (groups=%d, items=%d)" % (attempt + 1, len(groups), n))
+    return None
+
+
+def build_checklist_html(intro, groups, dl_html=""):
+    rows = []
+    for grp in groups:
+        items = "".join(
+            '<div style="display:flex;gap:12px;align-items:flex-start;padding:11px 4px;border-bottom:1px dashed %s">'
+            '<span aria-hidden="true" style="flex:0 0 24px;width:24px;height:24px;border:2px solid %s;border-radius:7px;background:#fff;margin-top:3px"></span>'
+            '<span style="line-height:1.95;color:#1f2937">%s</span></div>' % (LINE, NAVY, esc(it)) for it in grp["items"])
+        rows.append('<div style="margin-bottom:1.1em;break-inside:avoid"><div style="font-weight:800;color:%s;margin-bottom:.2em">%s</div>%s</div>'
+                    % (ORANGE, esc(grp["title"]), items))
+    return ('<div class="mm-checklist" dir="rtl" style="margin:1.2em 0;padding:1.4em 1.5em;border-radius:16px;background:#fff;border:1px solid %s;border-top:5px solid %s">'
+            '<p style="margin:0 0 1em;color:%s;line-height:1.9">%s</p>%s%s</div>' % (LINE, NAVY, MUTED, esc(intro), "".join(rows), dl_html))
+
+
+def checklist_file_html(title, intro, groups, slug):
+    """فایل HTML مستقل و قابل‌دانلود: تیک‌خوردنی، با نوار پیشرفت و ذخیره‌ی تیک‌ها در مرورگر، مناسب چاپ."""
+    total = sum(len(x["items"]) for x in groups)
+    body, k = [], 0
+    for grp in groups:
+        lab = []
+        for it in grp["items"]:
+            lab.append('<label><input type="checkbox"><span>%s</span></label>' % esc(it))
+            k += 1
+        body.append('<section class="grp"><h2>%s</h2>%s</section>' % (esc(grp["title"]), "".join(lab)))
+    page = """<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>@@title@@ | چک‌لیست</title><style>
+body{margin:0;background:#f4f8ef;font-family:Vazirmatn,Tahoma,"Segoe UI",sans-serif;color:#1f2937;line-height:1.9}
+.wrap{max-width:760px;margin:0 auto;padding:18px 14px 40px}
+header{background:@@navy@@;color:#fff;border-radius:16px;padding:22px 20px;margin-bottom:14px}
+header small{opacity:.85}h1{margin:4px 0 6px;font-size:21px;line-height:1.7}.sub{opacity:.92;font-size:14px}
+.bar{height:10px;background:#dfe6d6;border-radius:8px;overflow:hidden;margin:6px 0 4px}.bar i{display:block;height:100%;width:0;background:@@orange@@;transition:width .3s}
+#c{font-size:13px;color:#4b5563;margin-bottom:12px}
+.grp{background:#fff;border:1px solid @@line@@;border-radius:14px;padding:14px 16px;margin-bottom:14px}
+.grp h2{font-size:16px;color:@@orange@@;margin:0 0 4px}
+label{display:flex;gap:12px;align-items:flex-start;padding:10px 2px;border-bottom:1px dashed @@line@@;cursor:pointer}
+label:last-child{border-bottom:0}input{flex:0 0 22px;width:22px;height:22px;margin-top:5px;accent-color:@@navy@@}
+input:checked+span{text-decoration:line-through;color:#6b7280}
+.cta{text-align:center;margin:18px 0 8px}.cta a{display:inline-block;background:@@orange@@;color:#fff;text-decoration:none;padding:10px 18px;border-radius:10px;font-weight:700;margin:4px}
+.cta a.alt{background:#fff;color:@@navy@@;border:2px solid @@navy@@}
+footer{text-align:center;color:#6b7280;font-size:13px;margin-top:14px}
+@media print{body{background:#fff}.cta{display:none}.bar,#c{display:none}header{background:#fff;color:#000;border:2px solid @@navy@@}}
+</style></head><body><div class="wrap">
+<header><small>mohammadmohajer.ir | مجله رشد کسب‌وکار</small><h1>@@title@@</h1><div class="sub">@@intro@@</div></header>
+<div class="bar"><i id="p"></i></div><div id="c"></div>
+@@body@@
+<div class="cta"><a href="@@assess@@" target="_blank" rel="noopener">تست رایگان سنجش رشد کسب‌وکار</a><a class="alt" href="@@site@@" target="_blank" rel="noopener">مطالعه‌ی مقاله‌های بیشتر</a></div>
+<footer>✍️ @@author@@</footer></div>
+<script>(function(){var K="mmchk:@@key@@",b=document.querySelectorAll("input[type=checkbox]"),s={};
+try{s=JSON.parse(localStorage.getItem(K)||"{}")}catch(e){}
+function up(){var n=0;b.forEach(function(x){if(x.checked)n++});document.getElementById("p").style.width=(n*100/b.length)+"%";
+document.getElementById("c").textContent=n.toLocaleString("fa-IR")+" از "+b.length.toLocaleString("fa-IR")+" مورد انجام شد";}
+b.forEach(function(x,i){x.checked=!!s[i];x.addEventListener("change",function(){s[i]=x.checked;try{localStorage.setItem(K,JSON.stringify(s))}catch(e){}up()})});up();})();</script>
+</body></html>"""
+    return fill(page, title=esc(title), intro=esc(intro), body="".join(body), navy=NAVY, orange=ORANGE, line=LINE,
+                assess=esc(ASSESS_URL), site=esc(MAGAZINE_URL), author=esc(AUTHOR_LINE), key=re.sub(r"[^a-z0-9-]", "", slug)[:40] or "x")
+
+
+def checklist_download_button(title, intro, groups, slug):
+    """فایل را در کتابخانه‌ی رسانه آپلود می‌کند؛ اگر وردپرس اجازه ندهد، فایل را داخل خود لینک (data URI) می‌گذارد."""
+    data = checklist_file_html(title, intro, groups, slug).encode("utf-8")
+    fname = "checklist-%s.html" % slug
+    href = None
+    try:
+        _, url = upload_media(data, fname, "text/html", title + " (چک‌لیست)")
+        if url:
+            href = url
+            print("Checklist file URL:", url)
+    except Exception as e:
+        print("Checklist upload failed (%s)." % type(e).__name__)
+    if not href:
+        print("Checklist upload not allowed; embedding file in the download link.")
+        href = "data:text/html;charset=utf-8;base64," + base64.b64encode(data).decode("ascii")
+    return fill('<div style="margin:1.2em 0 .2em;text-align:center"><a href="@@u@@" download="@@f@@" rel="noopener" style="display:inline-block;background:@@o@@;color:#fff;'
+                'padding:.7em 1.5em;border-radius:10px;font-weight:700;text-decoration:none">دانلود چک‌لیست (فایل HTML تیک‌خوردنی)</a></div>',
+                u=esc(href), f=esc(fname), o=ORANGE)
+
+
 # ---------------- برچسب گام‌های مدل (step-1 تا step-17) ----------------
 def load_steps():
     """نگاشت شناسه‌ی ردیف تقویم ← گام‌های مدل، از steps.csv (ستون id و steps مثل 7 یا 7|8)."""
@@ -1127,7 +1258,7 @@ if __name__ == "__main__":
 کلمه‌ی کلیدی اصلی: %s
 کلمات فرعی: %s
 
-برای این مقاله یک عنوان جذاب (شامل کلمه‌ی کلیدی)، یک slug انگلیسی کوتاه و ۷ بخش طراحی کن. بخش اول مقدمه و بخش آخر جمع‌بندی است.
+برای این مقاله یک عنوان جذاب (شامل کلمه‌ی کلیدی)، یک slug انگلیسی کوتاه و ۷ بخش طراحی کن. بخش اول مقدمه و بخش آخر «چک‌لیست اجرایی» است (فهرست اقدام‌های قابل‌تیک‌زدن، نه جمع‌بندی متنی).
 عنوان بخش‌ها: کوتاه، روشن و جذاب، نه کلی؛ دو یا سه تا از آن‌ها شامل کلمه‌ی کلیدی یا مفهوم اصلی باشند. هر بخش وظیفه‌ی جدا داشته باشد.
 دقیقاً در این قالب و بدون هیچ توضیح دیگر:
 TITLE: ...
@@ -1138,7 +1269,7 @@ H3: ...
 H4: ...
 H5: ...
 H6: ...
-H7: جمع‌بندی | هدف بخش در یک جمله""" % (row["topic"], kw, kw2), 900)
+H7: چک‌لیست اجرایی | هدف بخش در یک جمله""" % (row["topic"], kw, kw2), 900)
     title = grab(o, "TITLE") or row["topic"]
     slug = re.sub(r"[^a-z0-9-]", "", grab(o, "SLUG").lower().replace(" ", "-"))[:60].strip("-") or ("article-" + row["id"])
     heads = []
@@ -1150,8 +1281,9 @@ H7: جمع‌بندی | هدف بخش در یک جمله""" % (row["topic"], kw,
         heads = [("مقدمه", "مسئله را زنده کن"), ("موضوع دقیقاً چیست؟", "توضیح ساده"),
                  ("چرا بیشتر مردم اشتباه می‌کنند؟", "نکته‌ای که کمتر دیده می‌شود"),
                  ("یک نمونه‌ی فرضی", "مثال ملموس"), ("برنامه‌ی عملی قدم‌به‌قدم", "راهکار اجرایی"),
-                 ("جمع‌بندی", "جمع‌بندی کوتاه")]
+                 ("چک‌لیست اجرایی", "اقدام‌های قابل‌تیک‌زدن")]
     heads = heads[:9]
+    heads[-1] = (CHK_TITLE, heads[-1][1])        # بخش آخر همیشه چک‌لیست است
     print("Title:", title, "| slug:", slug, "| sections:", len(heads))
 
     dup = wp("GET", WP + "/wp-json/wp/v2/posts", params={"slug": slug, "status": "any"}, auth=AUTH, timeout=60).json()
@@ -1162,8 +1294,17 @@ H7: جمع‌بندی | هدف بخش در یک جمله""" % (row["topic"], kw,
     QUOTE_SECTION = 2
     parts = []
     names = " | ".join(n for n, _ in heads)
+    chk_data = None
     for i, (name, goal) in enumerate(heads):
         prev = plain(" ".join(parts), 4000)[-400:]
+        if i == len(heads) - 1 and i > 0:
+            chk_data = gen_checklist(title, kw, parts)
+            if chk_data:
+                parts.append('<h2 id="mm-s%d" style="scroll-margin-top:90px">%s</h2>\n%s\n' % (i, esc(name), CHK_MARK))
+                break
+            print("Checklist failed; falling back to a written conclusion.")
+            name = "جمع‌بندی"
+            heads[i] = (name, goal)
         if i == 0:
             extra = "این بخش مقدمه است؛ مسئله را زنده کن و خواننده را وارد بحث کن."
         elif i == len(heads) - 1:
@@ -1200,7 +1341,7 @@ H7: جمع‌بندی | هدف بخش در یک جمله""" % (row["topic"], kw,
             fail_run("بخش «%s» پس از ۵ تلاش به فارسی درست تولید نشد (%s). مقاله‌ای ساخته نشد و موضوع از تقویم حذف نشده است؛ workflow «generate-article» را دوباره اجرا کنید." % (name, reason))
         head_html = "" if i == 0 else '<h2 id="mm-s%d" style="scroll-margin-top:90px">%s</h2>\n' % (i, esc(name))
         parts.append(head_html + body + "\n")
-    words = len(plain(" ".join(parts), 10 ** 7).split())
+    words = len(plain(" ".join(parts), 10 ** 7).split()) + (90 if chk_data else 0)
     minutes = max(3, int(math.ceil(words / 180.0)))
     print("Word count:", words, "| reading minutes:", minutes)
 
@@ -1308,6 +1449,16 @@ A4: ...""" % (title, kw), 1800)
     rel_html = build_related(related)
     src_html = build_sources(sources)
     core = justify("\n".join(parts)) + faq_html + rel_html + src_html
+    core_pdf = core
+    if chk_data:
+        c_intro, c_groups = chk_data
+        try:
+            dl_html = checklist_download_button(title, c_intro, c_groups, slug)
+        except Exception as e:
+            print("Checklist download button failed (%s); continuing without it." % type(e).__name__)
+            dl_html = ""
+        core = core.replace(CHK_MARK, build_checklist_html(c_intro, c_groups, dl_html))
+        core_pdf = core_pdf.replace(CHK_MARK, build_checklist_html(c_intro, c_groups, ""))
 
     toc_items = [("mm-s%d" % i, heads[i][0]) for i in range(1, len(heads))]
     if faq_html:
@@ -1319,7 +1470,7 @@ A4: ...""" % (title, kw), 1800)
 
     pdf_url = None
     if MAKE_PDF:
-        pdf = make_pdf(pdf_document(title, cover_b64, core, minutes))
+        pdf = make_pdf(pdf_document(title, cover_b64, core_pdf, minutes))
         if pdf:
             try:
                 _, pdf_url = upload_media(pdf, "%s.pdf" % slug, "application/pdf", title + " (PDF)")

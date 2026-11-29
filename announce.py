@@ -8,6 +8,9 @@ TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CH = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
 BALE_TOKEN = os.environ.get("BALE_BOT_TOKEN", "").strip()
 BALE_CH = os.environ.get("BALE_CHANNEL_ID", "").strip()
+RUBIKA_TOKEN = os.environ.get("RUBIKA_BOT_TOKEN", "").strip()
+RUBIKA_CH = os.environ.get("RUBIKA_CHANNEL_ID", "").strip()
+RUBIKA_OWNER = os.environ.get("RUBIKA_OWNER_CHAT_ID", "").strip()     # اختیاری: چت شخصی شما برای حالت آزمایشی
 EITAA_TOKEN = os.environ.get("EITAA_TOKEN", "").strip()
 EITAA_CH = os.environ.get("EITAA_CHANNEL_ID", "").strip()
 MAX_PER_RUN = 3
@@ -237,6 +240,55 @@ def eitaa_call(token, method, data, files=None):
         return False, type(e).__name__
 
 
+def rubika_call(token, method, payload, timeout=90):
+    """روبیکا (botapi.rubika.ir/v3): موفقیت یعنی HTTP 200 و status=OK. خروجی: (ok، data یا متن خطا)."""
+    try:
+        r = requests.post("https://botapi.rubika.ir/v3/%s/%s" % (token, method), json=payload, timeout=timeout)
+        try:
+            j = r.json()
+        except Exception:
+            j = {}
+        ok = r.status_code == 200 and isinstance(j, dict) and str(j.get("status", "OK")).upper() == "OK"
+        print("Rubika %s: HTTP %s ok=%s %s" % (method, r.status_code, ok, "" if ok else r.text[:200]))
+        return ok, (j.get("data") or {}) if ok else r.text[:200]
+    except Exception as e:
+        print("Rubika %s error: %s" % (method, type(e).__name__))
+        return False, type(e).__name__
+
+
+def send_rubika_text(token, chat, text):
+    ok, d = rubika_call(token, "sendMessage", {"chat_id": chat, "text": text[:4000]})
+    return ok, ("" if ok else str(d))
+
+
+def send_rubika_file(token, chat, data, filename, mime, ftype, caption):
+    """آپلود فایل در روبیکا: requestSendFile ← آپلود به upload_url ← sendFile. اگر شکست بخورد، فقط متن می‌فرستد."""
+    last = ""
+    for attempt in range(2):
+        ok, d = rubika_call(token, "requestSendFile", {"type": ftype})
+        url = d.get("upload_url") if ok and isinstance(d, dict) else ""
+        if not url:
+            last = str(d)
+            time.sleep(3)
+            continue
+        try:
+            r = requests.post(url, files={"file": (filename, data, mime)}, timeout=240)
+            j = r.json() if r.status_code == 200 else {}
+            fid = (j.get("data") or {}).get("file_id") if isinstance(j, dict) else None
+            print("Rubika upload: HTTP %s file_id=%s" % (r.status_code, "yes" if fid else "no"))
+        except Exception as e:
+            print("Rubika upload error:", type(e).__name__)
+            fid = None
+        if fid:
+            ok, d = rubika_call(token, "sendFile", {"chat_id": chat, "file_id": fid, "text": caption[:1000]})
+            if ok:
+                return True, ""
+            last = str(d)
+        time.sleep(3)
+    ok, err = send_rubika_text(token, chat, caption)
+    return ok, ("(بدون فایل؛ آپلود در روبیکا خطا داد)" if ok else (err or last))
+
+
 def send_eitaa(token, chat, jpg, plain_cap, title):
     err = ""
     if jpg:
@@ -361,10 +413,11 @@ def compose(head, body, link):
 
 def dest(owner=False):
     if owner:   # آزمایش: فقط چت شخصی شما
-        d = [("Telegram", "https://api.telegram.org/bot%s/", TG_TOKEN, g.TG_CHAT), ("Bale", "https://tapi.bale.ai/bot%s/", BALE_TOKEN, g.BALE_CHAT)]
+        d = [("Telegram", "https://api.telegram.org/bot%s/", TG_TOKEN, g.TG_CHAT), ("Bale", "https://tapi.bale.ai/bot%s/", BALE_TOKEN, g.BALE_CHAT),
+             ("Rubika", None, RUBIKA_TOKEN, RUBIKA_OWNER)]
     else:
         d = [("Telegram", "https://api.telegram.org/bot%s/", TG_TOKEN, TG_CH), ("Bale", "https://tapi.bale.ai/bot%s/", BALE_TOKEN, BALE_CH),
-             ("Eitaa", None, EITAA_TOKEN, EITAA_CH)]
+             ("Eitaa", None, EITAA_TOKEN, EITAA_CH), ("Rubika", None, RUBIKA_TOKEN, RUBIKA_CH)]
     return [x for x in d if x[2] and x[3]]
 
 
@@ -373,6 +426,8 @@ def send_text_all(plain, html, link, title, owner=False):
     for name, base, tok, chat in dest(owner):
         if name == "Eitaa":
             res[name] = send_eitaa(tok, chat, None, plain, title)[0]
+        elif name == "Rubika":
+            res[name] = send_rubika_text(tok, chat, plain)[0]
         else:
             res[name] = send_bot_api(name, base, tok, chat, None, plain, html, link, button=False)[0]
     return res
@@ -425,6 +480,8 @@ def send_doc_all(data, filename, plain, html, link, title, owner=False, btn="م�
                 if ok:
                     break
             res[name] = ok
+        elif name == "Rubika":
+            res[name] = send_rubika_file(tok, chat, data, filename, "application/pdf", "File", (eitaa_plain or plain))[0]
         else:
             res[name] = send_doc_bot_api(name, base, tok, chat, data, filename, plain, html, link, btn, buttons)
     return res
@@ -568,6 +625,9 @@ def retry_missed(st, posts):
                 ok, note = send_bot_api("Telegram", "https://api.telegram.org/bot%s/", TG_TOKEN, TG_CH, jpg, plain_cap, html_cap, p["link"], photo_url)
             elif name == "Eitaa" and EITAA_TOKEN and EITAA_CH:
                 ok, note = send_eitaa(EITAA_TOKEN, EITAA_CH, jpg, plain_cap, p["title"])
+            elif name == "Rubika" and RUBIKA_TOKEN and RUBIKA_CH:
+                ok, note = (send_rubika_file(RUBIKA_TOKEN, RUBIKA_CH, jpg, "cover.jpg", "image/jpeg", "Image", plain_cap) if jpg
+                            else send_rubika_text(RUBIKA_TOKEN, RUBIKA_CH, plain_cap))
             else:
                 ok, note = True, ""
             if ok:
@@ -585,7 +645,7 @@ def retry_missed(st, posts):
 def main():
     if TEST_FOLLOW_ID.isdigit():
         return run_test(int(TEST_FOLLOW_ID))
-    channels = [("Telegram", TG_TOKEN and TG_CH), ("Bale", BALE_TOKEN and BALE_CH), ("Eitaa", EITAA_TOKEN and EITAA_CH)]
+    channels = [("Telegram", TG_TOKEN and TG_CH), ("Bale", BALE_TOKEN and BALE_CH), ("Eitaa", EITAA_TOKEN and EITAA_CH), ("Rubika", RUBIKA_TOKEN and RUBIKA_CH)]
     if not any(c[1] for c in channels):
         sys.exit("هیچ کانالی تنظیم نشده است (Secretهای کانال را بسازید).")
     posts = fetch_recent()
@@ -622,6 +682,11 @@ def main():
             res["Bale"], errs["Bale"] = send_bot_api("Bale", "https://tapi.bale.ai/bot%s/", BALE_TOKEN, BALE_CH, jpg, plain_cap, html_cap, p["link"], photo_url)
         if EITAA_TOKEN and EITAA_CH:
             res["Eitaa"], errs["Eitaa"] = send_eitaa(EITAA_TOKEN, EITAA_CH, jpg, plain_cap, p["title"])
+        if RUBIKA_TOKEN and RUBIKA_CH:
+            if jpg:
+                res["Rubika"], errs["Rubika"] = send_rubika_file(RUBIKA_TOKEN, RUBIKA_CH, jpg, "cover.jpg", "image/jpeg", "Image", plain_cap)
+            else:
+                res["Rubika"], errs["Rubika"] = send_rubika_text(RUBIKA_TOKEN, RUBIKA_CH, plain_cap)
         key = str(p["id"])
         st["attempts"][key] = st["attempts"].get(key, 0) + 1
         if any(res.values()) or st["attempts"][key] >= 3:
