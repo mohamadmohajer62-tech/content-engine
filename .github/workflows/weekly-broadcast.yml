@@ -48,6 +48,9 @@ jobs:
           BALE_CHANNEL_ID: ${{ secrets.BALE_CHANNEL_ID }}
           EITAA_TOKEN: ${{ secrets.EITAA_TOKEN }}
           EITAA_CHANNEL_ID: ${{ secrets.EITAA_CHANNEL_ID }}
+          RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
+          RUBIKA_CHANNEL_ID: ${{ secrets.RUBIKA_CHANNEL_ID }}
+          RUBIKA_OWNER_CHAT_ID: ${{ secrets.RUBIKA_OWNER_CHAT_ID }}
           ISSUE_NO: ${{ github.event.inputs.issue_no }}
           TEST_OWNER: ${{ github.event.inputs.test_owner }}
           FORCE: ${{ github.event.inputs.force }}

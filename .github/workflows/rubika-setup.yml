@@ -1,0 +1,39 @@
+name: rubika-setup
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "me = بررسی توکن ، updates = فهرست شناسه‌ی چت‌ها ، test = ارسال پیام آزمایشی"
+        default: "me"
+        type: choice
+        options:
+          - me
+          - updates
+          - test
+      chat_id:
+        description: "فقط برای mode=test: شناسه‌ی چت یا کانال"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  r:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Lower MTU
+        run: |
+          IFACE=$(ip route show default | awk '{print $5}' | head -1)
+          sudo ip link set dev "$IFACE" mtu 1200
+      - name: Rubika setup
+        env:
+          RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
+          MODE: ${{ github.event.inputs.mode }}
+          CHAT_ID: ${{ github.event.inputs.chat_id }}
+        run: python rubika_setup.py
