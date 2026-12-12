@@ -421,15 +421,19 @@ def dest(owner=False):
     return [x for x in d if x[2] and x[3]]
 
 
-def send_text_all(plain, html, link, title, owner=False):
+def send_one_text(name, base, tok, chat, plain, html, link, title, button=False, btn_text="مطالعه‌ی مقاله", plain_alt=None):
+    """ارسال یک پیام متنی به یک مقصد. ایتا و روبیکا کلید شیشه‌ای ندارند و متن جایگزین (plain_alt، با لینک) می‌گیرند."""
+    if name == "Eitaa":
+        return send_eitaa(tok, chat, None, plain_alt or plain, title)
+    if name == "Rubika":
+        return send_rubika_text(tok, chat, plain_alt or plain)
+    return send_bot_api(name, base, tok, chat, None, plain, html, link, button=button, btn_text=btn_text)
+
+
+def send_text_all(plain, html, link, title, owner=False, button=False, btn_text="مطالعه‌ی مقاله", plain_alt=None):
     res = {}
     for name, base, tok, chat in dest(owner):
-        if name == "Eitaa":
-            res[name] = send_eitaa(tok, chat, None, plain, title)[0]
-        elif name == "Rubika":
-            res[name] = send_rubika_text(tok, chat, plain)[0]
-        else:
-            res[name] = send_bot_api(name, base, tok, chat, None, plain, html, link, button=False)[0]
+        res[name] = send_one_text(name, base, tok, chat, plain, html, link, title, button, btn_text, plain_alt)[0]
     return res
 
 
@@ -642,9 +646,183 @@ def retry_missed(st, posts):
         save_state(st)
 
 
+# ---------------- حالت «یک پست بلند راهبردی» (پیش‌فرض) ----------------
+POST_MODE = os.environ.get("POST_MODE", "single").strip().lower()          # single = یک پست در روز ، legacy = اعلان + ۳ پیام پیاپی
+SEND_HOUR = int(os.environ.get("SEND_HOUR", "11") or 11)                    # ساعت ارسال به وقت تهران
+POST_LINK = os.environ.get("POST_LINK", "1").strip() != "0"                 # لینک مقاله (کلید شیشته‌ای / خط آخر)
+MIN_POST_GAP = int(os.environ.get("MIN_POST_GAP_MIN", "30") or 30) * 60
+STRAT_KEYS = ("TITLE", "HOOK", "CONTEXT", "LISTHEAD", "EXPLAIN", "CLOSE")
+
+
+def parse_strategic(text):
+    """برچسب‌ها (TITLE: ، L1: ، RX1: ...) را از خروجی مدل جدا می‌کند؛ خط‌های ادامه به برچسب قبلی می‌چسبند."""
+    d, cur = {}, None
+    for line in str(text).replace("\r", "").splitlines():
+        m = re.match(r"^\s*(TITLE|HOOK|CONTEXT|LISTHEAD|EXPLAIN|CLOSE|L[1-6]|RX[1-6])\s*[:：]\s*(.*)$", line)
+        if m:
+            cur = m.group(1)
+            d[cur] = m.group(2).strip()
+        elif cur and line.strip():
+            d[cur] += " " + line.strip()
+    return d
+
+
+def build_strategic(d):
+    ls = [strip_emoji(d["L%d" % i]) for i in range(1, 7) if d.get("L%d" % i)]
+    rx = [strip_emoji(d["RX%d" % i]) for i in range(1, 7) if d.get("RX%d" % i)]
+    out = ["🔲⭕️ " + strip_emoji(d["TITLE"]), "", strip_emoji(d["HOOK"]), "", strip_emoji(d["CONTEXT"]), "", strip_emoji(d["LISTHEAD"])]
+    out += ["%s) %s" % (g.fa(i + 1), t) for i, t in enumerate(ls)]
+    out += ["", strip_emoji(d["EXPLAIN"]), "", "☑️⭕️ تجویز راهبردی: چه باید کرد؟"]
+    for i, t in enumerate(rx):
+        out += ["%s) %s" % (g.fa(i + 1), t), ""]
+    out.append(strip_emoji(d["CLOSE"]))
+    return "\n".join(out)
+
+
+def gen_strategic(title, text):
+    """پست بلند راهبردی از زبان محمد مهاجر، با همان ساختار نمونه: عنوان، مقدمه، فهرست نشانه‌ها، تجویز راهبردی، جمع‌بندی."""
+    prompt = ("""عنوان مقاله: %s
+
+متن مقاله:
+%s
+
+از روی همین مقاله یک «پست بلند راهبردی» برای کانال بنویس؛ اول‌شخص و با صدای محمد مهاجر (استراتژیست رشد کسب‌وکار)، صمیمی، روشن و کاربردی، برای مدیران و صاحبان کسب‌وکار ایرانی. این خلاصه‌ی مقاله نیست؛ یک نگاه و تجویز است و خواننده باید بعد از خواندن بداند چه کاری را از امروز عوض کند.
+هر برچسب را در یک خط جدا و دقیقاً به این شکل بنویس:
+TITLE: عنوان کوتاه و جذاب پست (حداکثر ۹ کلمه)
+HOOK: ۲ تا ۳ جمله؛ یک سؤال یا مقایسه‌ی کنجکاوبرانگیز از دنیای کسب‌وکار
+CONTEXT: ۳ تا ۴ جمله؛ مسئله را در کسب‌وکارهای ایرانی توضیح بده
+LISTHEAD: یک سؤال کوتاه مثل «این مشکل در کسب‌وکار چه شکلی است؟»
+L1: عنوان کوتاه: توضیح یک جمله‌ای
+L2: ...
+L3: ...
+L4: ...
+L5: ...
+EXPLAIN: ۳ تا ۴ جمله که نشان دهد این نشانه‌ها چرا مهم‌اند
+RX1: یک تجویز مشخص و قابل‌اجرا (۲ تا ۴ جمله؛ اگر لازم شد با مثال «فرض کنید ...»)
+RX2: ...
+RX3: ...
+RX4: ...
+RX5: ...
+CLOSE: ۲ جمله‌ی جمع‌بندی که با یک جمله‌ی ماندگار تمام شود
+قواعد: فقط فارسی؛ بدون ایموجی، بولد، هشتگ، لینک و شماره‌گذاری؛ هر عدد یا آمار فقط اگر در متن مقاله آمده؛ از خودت عدد نساز.""" % (title, text[:6000]))
+    for attempt in range(3):
+        try:
+            out = g.ask(prompt, 2200, "You write Persian channel posts in the first-person voice of Mohammad Mohajer, a business-growth strategist. Follow the requested labelled format exactly.", min_len=300)
+        except SystemExit:
+            return ""
+        d = parse_strategic(out)
+        ls = [k for k in d if re.match(r"^L\d$", k)]
+        rx = [k for k in d if re.match(r"^RX\d$", k)]
+        ok = (all(len(strip_emoji(d.get(k, ""))) >= 25 for k in STRAT_KEYS)
+              and 4 <= len(ls) <= 6 and 4 <= len(rx) <= 6
+              and all(len(strip_emoji(d[k])) >= 15 for k in ls) and all(len(strip_emoji(d[k])) >= 50 for k in rx))
+        post = build_strategic(d) if ok else ""
+        if post and 1400 <= len(post) <= 3500 and g.latin_ratio(post) <= 0.1:
+            return post
+        print("Strategic post attempt %d rejected (len=%d)." % (attempt + 1, len(post)))
+    return ""
+
+
+def finish_post(post, link):
+    """دو متن نهایی: (۱) برای تلگرام و بله (لینک به‌صورت کلید شیشه‌ای)، (۲) برای ایتا و روبیکا (لینک در خط آخر)."""
+    sig = "✍️ %s\n\n🆔️ %s" % (SIG_NAME, HANDLE)
+    base = post + "\n\n" + sig
+    alt = (post + "\n\n🔗 متن کامل مقاله و چک‌لیست اجرایی:\n" + link + "\n\n" + sig) if POST_LINK else base
+    return base, alt
+
+
+def send_strategic(p, post, owner=False, only=None):
+    base, alt = finish_post(post, p["link"])
+    html = g.esc(base)
+    res, errs = {}, {}
+    for name, b, tok, chat in dest(owner):
+        if only and name not in only:
+            continue
+        ok, err = send_one_text(name, b, tok, chat, base, html, p["link"], p["title"], button=POST_LINK,
+                                btn_text="مطالعه‌ی کامل مقاله", plain_alt=alt)
+        res[name], errs[name] = ok, err
+    return res, errs, base, alt
+
+
+def run_test_single(post_id):
+    """آزمایش: پست راهبردی فقط به چت شخصی شما می‌آید، نه به کانال‌ها."""
+    full = post_full(post_id)
+    if not full:
+        sys.exit("مقاله پیدا نشد.")
+    post = gen_strategic(full["title"], full["text"])
+    if not post:
+        g.notify("🧪 آزمایش پست راهبردی: تولید متن موفق نبود؛ دوباره اجرا کنید.")
+        return
+    res, errs, _, _ = send_strategic({"link": full["link"], "title": full["title"]}, post, owner=True)
+    line = " | ".join("%s %s" % (k, "✅" if v else "❌") for k, v in res.items()) or "چت شخصی تنظیم نیست"
+    print("TEST single post:", line)
+    g.notify("🧪 آزمایش پست راهبردی مقاله‌ی %s (فقط به شما):\n%s" % (post_id, line))
+
+
+def retry_single(st):
+    """مقصدی که خطا داد (مثلاً بله) در اجراهای بعدی دوباره امتحان می‌شود (تا ۴ بار)."""
+    for key, m in list(st.get("missed_single", {}).items()):
+        res, errs, _, _ = send_strategic({"link": m["link"], "title": m["title"]}, m["post"], only=m["names"])
+        m["names"] = [n for n in m["names"] if not res.get(n)]
+        m["tries"] = m.get("tries", 0) + 1
+        if not m["names"]:
+            del st["missed_single"][key]
+            g.notify("🔁 ارسال دوباره‌ی پست راهبردی انجام شد:\n%s" % m["title"])
+        elif m["tries"] >= 4:
+            g.notify("⚠️ پست «%s» بعد از ۴ تلاش در این مقصدها ارسال نشد: %s" % (m["title"], "، ".join(m["names"])))
+            del st["missed_single"][key]
+        save_state(st)
+
+
+def main_single(st, posts, force):
+    now = dt.datetime.now(IR_TZ)
+    st["follow"] = {}                                    # پیام‌های پیاپی قدیمی دیگر ارسال نمی‌شوند
+    retry_single(st)
+    if now.hour < SEND_HOUR and not force:
+        print("Before %02d:00 Tehran; the strategic post waits until then." % SEND_HOUR)
+        save_state(st)
+        return
+    if not force and time.time() - st.get("last_post", 0) < MIN_POST_GAP:
+        print("A post was sent less than %d minutes ago; waiting." % (MIN_POST_GAP // 60))
+        save_state(st)
+        return
+    new = [p for p in posts if p["id"] not in st["ids"] or p["id"] in force]
+    new.sort(key=lambda p: p["date"])
+    print("New published posts:", [p["id"] for p in new])
+    for p in new[:1]:                                    # هر اجرا حداکثر یک پست
+        key = str(p["id"])
+        if p["id"] in force:
+            st["attempts"][key] = 0
+            if p["id"] in st["ids"]:
+                st["ids"].remove(p["id"])
+        full = post_full(p["id"])
+        post = gen_strategic(p["title"], full["text"]) if full else ""
+        if not post:
+            st["attempts"][key] = st["attempts"].get(key, 0) + 1
+            print("Strategic post generation failed (attempt %d)." % st["attempts"][key])
+            if st["attempts"][key] >= 3:
+                st["ids"].append(p["id"])
+                g.notify("⚠️ پست راهبردی مقاله‌ی «%s» سه بار تولید نشد و ارسال نشد. با FORCE_IDS=%s می‌توانید دوباره امتحان کنید." % (p["title"], p["id"]))
+            save_state(st)
+            return
+        res, errs, _, _ = send_strategic(p, post)
+        st["ids"].append(p["id"])
+        failed = [k for k, v in res.items() if not v]
+        if failed and any(res.values()):
+            st.setdefault("missed_single", {})[key] = {"names": failed, "tries": 0, "post": post, "title": p["title"], "link": p["link"]}
+        if any(res.values()):
+            st["last_post"] = int(time.time())
+        line = " | ".join("%s %s" % (k, "✅" if v else "❌") for k, v in res.items())
+        details = "\n".join("• %s: %s" % (k, (hint(errs[k]) or errs[k][:120])) for k, v in res.items() if (not v) or errs.get(k))
+        print("Strategic post %s: %s" % (p["id"], line))
+        g.notify("📣 پست راهبردی مقاله در کانال‌ها ارسال شد:\n%s\n\n%s%s" % (p["title"], line, ("\n\n" + details) if details else ""))
+        save_state(st)
+    save_state(st)
+
+
 def main():
     if TEST_FOLLOW_ID.isdigit():
-        return run_test(int(TEST_FOLLOW_ID))
+        return run_test_single(int(TEST_FOLLOW_ID)) if POST_MODE == "single" else run_test(int(TEST_FOLLOW_ID))
     channels = [("Telegram", TG_TOKEN and TG_CH), ("Bale", BALE_TOKEN and BALE_CH), ("Eitaa", EITAA_TOKEN and EITAA_CH), ("Rubika", RUBIKA_TOKEN and RUBIKA_CH)]
     if not any(c[1] for c in channels):
         sys.exit("هیچ کانالی تنظیم نشده است (Secretهای کانال را بسازید).")
@@ -663,6 +841,8 @@ def main():
         print("Quiet hours (%s–%s Tehran): nothing sent; pending posts and follow-ups wait for the morning." % (QUIET_START, QUIET_END))
         save_state(st)
         return
+    if POST_MODE == "single":
+        return main_single(st, posts, force)
     new = [p for p in posts if p["id"] not in st["ids"] or p["id"] in force]
     for p in new:
         if p["id"] in force:
