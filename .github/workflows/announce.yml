@@ -52,6 +52,10 @@ jobs:
           RUBIKA_BOT_TOKEN: ${{ secrets.RUBIKA_BOT_TOKEN }}
           RUBIKA_CHANNEL_ID: ${{ secrets.RUBIKA_CHANNEL_ID }}
           RUBIKA_OWNER_CHAT_ID: ${{ secrets.RUBIKA_OWNER_CHAT_ID }}
+          # حالت ارسال: single = فقط یک پست بلند راهبردی برای هر مقاله ، legacy = روش قبلی (اعلان + ۳ پیام پیاپی)
+          POST_MODE: "single"
+          SEND_HOUR: "11"        # ساعت ارسال به وقت تهران
+          POST_LINK: "1"         # ۱ = لینک مقاله (کلید شیشه‌ای در تلگرام و بله، خط آخر در ایتا و روبیکا) ، ۰ = بدون لینک
           FORCE_IDS: ${{ github.event.inputs.force_ids }}
           TEST_FOLLOW_ID: ${{ github.event.inputs.test_follow_id }}
         run: python announce.py
