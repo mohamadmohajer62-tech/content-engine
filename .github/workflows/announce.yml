@@ -60,6 +60,7 @@ jobs:
           TEST_FOLLOW_ID: ${{ github.event.inputs.test_follow_id }}
         run: python announce.py
       - name: Save state
+        if: always()          # حتی اگر مرحله‌ی قبل خطا بدهد، وضعیت ذخیره شود (جلوگیری از ارسال تکراری)
         run: |
           git config user.name "content-bot"
           git config user.email "bot@users.noreply.github.com"
