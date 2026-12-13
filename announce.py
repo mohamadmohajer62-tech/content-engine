@@ -112,7 +112,7 @@ def tag_names(ids):
         r = g.wp("GET", g.WP + "/wp-json/wp/v2/tags", tries=3, auth=g.AUTH,
                  params={"include": ",".join(str(i) for i in ids[:14]), "per_page": 20, "_fields": "name"})
         # برچسب‌های فنی step-1 تا step-17 هشتگ نشوند
-        return [t["name"] for t in r.json() if not re.match(r"^step-\d+$", t["name"].strip())][:6]
+        return [t["name"] for t in r.json() if not re.match(r"^(step-\d+|mm-posted)$", t["name"].strip())][:6]
     except Exception:
         return []
 
@@ -240,20 +240,28 @@ def eitaa_call(token, method, data, files=None):
         return False, type(e).__name__
 
 
-def rubika_call(token, method, payload, timeout=90):
-    """روبیکا (botapi.rubika.ir/v3): موفقیت یعنی HTTP 200 و status=OK. خروجی: (ok، data یا متن خطا)."""
-    try:
-        r = requests.post("https://botapi.rubika.ir/v3/%s/%s" % (token, method), json=payload, timeout=timeout)
+def rubika_call(token, method, payload, timeout=60):
+    """روبیکا (botapi.rubika.ir/v3): موفقیت یعنی HTTP 200 و status=OK. اتصال ۱۲ ثانیه فرصت دارد و تا ۳ بار تکرار می‌شود
+    (از بعضی سرورهای گیت‌هاب گاهی ConnectTimeout می‌دهد). خروجی: (ok، data یا متن خطا)."""
+    last = ""
+    for attempt in range(3):
         try:
-            j = r.json()
-        except Exception:
-            j = {}
-        ok = r.status_code == 200 and isinstance(j, dict) and str(j.get("status", "OK")).upper() == "OK"
-        print("Rubika %s: HTTP %s ok=%s %s" % (method, r.status_code, ok, "" if ok else r.text[:200]))
-        return ok, (j.get("data") or {}) if ok else r.text[:200]
-    except Exception as e:
-        print("Rubika %s error: %s" % (method, type(e).__name__))
-        return False, type(e).__name__
+            r = requests.post("https://botapi.rubika.ir/v3/%s/%s" % (token, method), json=payload, timeout=(12, timeout))
+            try:
+                j = r.json()
+            except Exception:
+                j = {}
+            ok = r.status_code == 200 and isinstance(j, dict) and str(j.get("status", "OK")).upper() == "OK"
+            print("Rubika %s: HTTP %s ok=%s %s" % (method, r.status_code, ok, "" if ok else r.text[:200]))
+            return ok, (j.get("data") or {}) if ok else r.text[:200]
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as e:
+            last = type(e).__name__
+            print("Rubika %s connect error (try %d/3): %s" % (method, attempt + 1, last))
+            time.sleep(4)
+        except Exception as e:
+            print("Rubika %s error: %s" % (method, type(e).__name__))
+            return False, type(e).__name__
+    return False, last
 
 
 def send_rubika_text(token, chat, text):
@@ -654,6 +662,39 @@ MIN_POST_GAP = int(os.environ.get("MIN_POST_GAP_MIN", "30") or 30) * 60
 STRAT_KEYS = ("TITLE", "HOOK", "CONTEXT", "LISTHEAD", "EXPLAIN", "CLOSE")
 
 
+POSTED_SLUG = "mm-posted"
+
+
+def posted_tag_id(create=False):
+    """برچسب فنی mm-posted: بعد از ارسال روی خود مقاله ثبت می‌شود تا حتی اگر فایل وضعیت گیت‌هاب ذخیره نشد، پست تکراری نرود."""
+    try:
+        r = g.wp("GET", g.WP + "/wp-json/wp/v2/tags", tries=2, auth=g.AUTH, params={"slug": POSTED_SLUG, "_fields": "id"}, timeout=60)
+        if r.status_code == 200 and r.json():
+            return r.json()[0]["id"]
+        if create:
+            r = g.wp("POST", g.WP + "/wp-json/wp/v2/tags", tries=2, auth=g.AUTH, json={"name": POSTED_SLUG, "slug": POSTED_SLUG}, timeout=60)
+            if r.status_code in (200, 201):
+                return r.json()["id"]
+            if r.status_code == 400 and "term_id" in r.text:
+                return r.json()["data"]["term_id"]
+    except Exception as e:
+        print("posted tag error:", type(e).__name__)
+    return None
+
+
+def mark_posted(p):
+    tid = posted_tag_id(create=True)
+    if not tid:
+        print("Could not create the posted marker tag; relying on the state file only.")
+        return
+    try:
+        r = g.wp("POST", "%s/wp-json/wp/v2/posts/%s" % (g.WP, p["id"]), tries=3, auth=g.AUTH, timeout=90,
+                 json={"tags": list(p.get("tags") or []) + [tid]})
+        print("Posted marker: HTTP", r.status_code)
+    except Exception as e:
+        print("Posted marker failed:", type(e).__name__)
+
+
 def parse_strategic(text):
     """برچسب‌ها (TITLE: ، L1: ، RX1: ...) را از خروجی مدل جدا می‌کند؛ خط‌های ادامه به برچسب قبلی می‌چسبند."""
     d, cur = {}, None
@@ -768,8 +809,8 @@ def retry_single(st):
         if not m["names"]:
             del st["missed_single"][key]
             g.notify("🔁 ارسال دوباره‌ی پست راهبردی انجام شد:\n%s" % m["title"])
-        elif m["tries"] >= 4:
-            g.notify("⚠️ پست «%s» بعد از ۴ تلاش در این مقصدها ارسال نشد: %s" % (m["title"], "، ".join(m["names"])))
+        elif m["tries"] >= 6:
+            g.notify("⚠️ پست «%s» بعد از ۶ تلاش در این مقصدها ارسال نشد: %s" % (m["title"], "، ".join(m["names"])))
             del st["missed_single"][key]
         save_state(st)
 
@@ -786,6 +827,10 @@ def main_single(st, posts, force):
         print("A post was sent less than %d minutes ago; waiting." % (MIN_POST_GAP // 60))
         save_state(st)
         return
+    ptag = posted_tag_id()
+    for p in posts:                                      # علامت «ارسال‌شده» روی خود مقاله، حتی اگر در فایل وضعیت نباشد
+        if ptag and ptag in (p.get("tags") or []) and p["id"] not in st["ids"] and p["id"] not in force:
+            st["ids"].append(p["id"])
     new = [p for p in posts if p["id"] not in st["ids"] or p["id"] in force]
     new.sort(key=lambda p: p["date"])
     print("New published posts:", [p["id"] for p in new])
@@ -807,6 +852,9 @@ def main_single(st, posts, force):
             return
         res, errs, _, _ = send_strategic(p, post)
         st["ids"].append(p["id"])
+        if any(res.values()):
+            save_state(st)                               # بلافاصله بعد از ارسال، پیش از هر کار دیگر
+            mark_posted(p)
         failed = [k for k, v in res.items() if not v]
         if failed and any(res.values()):
             st.setdefault("missed_single", {})[key] = {"names": failed, "tries": 0, "post": post, "title": p["title"], "link": p["link"]}
