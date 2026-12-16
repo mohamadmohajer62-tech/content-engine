@@ -660,52 +660,43 @@ SEND_HOUR = int(os.environ.get("SEND_HOUR", "11") or 11)                    # س
 POST_LINK = os.environ.get("POST_LINK", "1").strip() != "0"                 # لینک مقاله (کلید شیشته‌ای / خط آخر)
 MIN_POST_GAP = int(os.environ.get("MIN_POST_GAP_MIN", "30") or 30) * 60
 STRAT_KEYS = ("TITLE", "HOOK", "CONTEXT", "LISTHEAD", "EXPLAIN", "CLOSE")
-
-
-POSTED_SLUG = "mm-posted"
-
-
-def posted_tag_id(create=False):
-    """برچسب فنی mm-posted: بعد از ارسال روی خود مقاله ثبت می‌شود تا حتی اگر فایل وضعیت گیت‌هاب ذخیره نشد، پست تکراری نرود."""
-    try:
-        r = g.wp("GET", g.WP + "/wp-json/wp/v2/tags", tries=2, auth=g.AUTH, params={"slug": POSTED_SLUG, "_fields": "id"}, timeout=60)
-        if r.status_code == 200 and r.json():
-            return r.json()[0]["id"]
-        if create:
-            r = g.wp("POST", g.WP + "/wp-json/wp/v2/tags", tries=2, auth=g.AUTH, json={"name": POSTED_SLUG, "slug": POSTED_SLUG}, timeout=60)
-            if r.status_code in (200, 201):
-                return r.json()["id"]
-            if r.status_code == 400 and "term_id" in r.text:
-                return r.json()["data"]["term_id"]
-    except Exception as e:
-        print("posted tag error:", type(e).__name__)
-    return None
-
-
-def mark_posted(p):
-    tid = posted_tag_id(create=True)
-    if not tid:
-        print("Could not create the posted marker tag; relying on the state file only.")
-        return
-    try:
-        r = g.wp("POST", "%s/wp-json/wp/v2/posts/%s" % (g.WP, p["id"]), tries=3, auth=g.AUTH, timeout=90,
-                 json={"tags": list(p.get("tags") or []) + [tid]})
-        print("Posted marker: HTTP", r.status_code)
-    except Exception as e:
-        print("Posted marker failed:", type(e).__name__)
+POST_MODEL = os.environ.get("POST_MODEL", "").strip()                      # اختیاری: مدل قوی‌تر فقط برای این پست (مثلاً gpt-4o)
+GROUP_TAGS = ["#تحلیل_بازار", "#برندینگ", "#قیمت_گذاری", "#جذب_مشتری", "#فروش", "#وفاداری_مشتری", "#سیستم_سازی", "#ابزار_رشد"]
+OPEN_MODES = [
+    "یک صحنه‌ی کوتاه از یک جلسه یا گفت‌وگو با یک مدیر شروع کن (صحنه را کلی و باورپذیر بنویس؛ نام آدم و شرکت و شهر و عدد دقیق نیاور).",
+    "با یک برداشت شخصی خودت از سال‌ها کار با کسب‌وکارها شروع کن؛ چیزی که بارها دیده‌ای و حالا می‌خواهی روی آن تأمل کنی.",
+    "مستقیم و بی‌مقدمه از یک مشکل ملموس و روزمره‌ی مدیر شروع کن، با یک جمله‌ی کوتاه و تیز.",
+    "با یک پرسش غافلگیرکننده یا یک تناقض شروع کن که خواننده را وادار کند مکث کند.",
+    "یک باور رایج و اشتباه را زیر سؤال ببر و از همان‌جا وارد بحث شو.",
+]
+BANNED = ("در دنیای امروز", "امروزه", "در این پست", "به طور کلی", "نکته‌ی مهم", "همان‌طور که می‌دانید", "بدون شک", "در دنیای پررقابت", "نکات کلیدی")
 
 
 def parse_strategic(text):
     """برچسب‌ها (TITLE: ، L1: ، RX1: ...) را از خروجی مدل جدا می‌کند؛ خط‌های ادامه به برچسب قبلی می‌چسبند."""
     d, cur = {}, None
     for line in str(text).replace("\r", "").splitlines():
-        m = re.match(r"^\s*(TITLE|HOOK|CONTEXT|LISTHEAD|EXPLAIN|CLOSE|L[1-6]|RX[1-6])\s*[:：]\s*(.*)$", line)
+        m = re.match(r"^\s*(TITLE|HOOK|CONTEXT|LISTHEAD|EXPLAIN|CLOSE|GROUP|TOPIC|L[1-6]|RX[1-6])\s*[:：]\s*(.*)$", line)
         if m:
             cur = m.group(1)
             d[cur] = m.group(2).strip()
         elif cur and line.strip():
             d[cur] += " " + line.strip()
     return d
+
+
+def hashtags_for(d):
+    """یک هشتگ دسته (از فهرست ثابت) و حداکثر یک هشتگ موضوعی؛ جمعاً یک یا دو هشتگ."""
+    grp = (d.get("GROUP") or "").strip().split()[:1]
+    grp = grp[0] if grp and grp[0] in GROUP_TAGS else "#رشد_کسب_وکار"
+    tags = [grp]
+    topic = (d.get("TOPIC") or "").strip().split()[:1]
+    if topic:
+        t = topic[0] if topic[0].startswith("#") else "#" + topic[0]
+        t = t.replace("‌", "_")
+        if re.match(r"^#[\u0600-\u06FFa-zA-Z0-9_]{2,28}$", t) and t != grp:
+            tags.append(t)
+    return " ".join(tags)
 
 
 def build_strategic(d):
@@ -716,52 +707,69 @@ def build_strategic(d):
     out += ["", strip_emoji(d["EXPLAIN"]), "", "☑️⭕️ تجویز راهبردی: چه باید کرد؟"]
     for i, t in enumerate(rx):
         out += ["%s) %s" % (g.fa(i + 1), t), ""]
-    out.append(strip_emoji(d["CLOSE"]))
+    out += [strip_emoji(d["CLOSE"]), "", hashtags_for(d)]
     return "\n".join(out)
 
 
-def gen_strategic(title, text):
-    """پست بلند راهبردی از زبان محمد مهاجر، با همان ساختار نمونه: عنوان، مقدمه، فهرست نشانه‌ها، تجویز راهبردی، جمع‌بندی."""
+def gen_strategic(title, text, mode=0):
+    """پست بلند راهبردی به زبان اول‌شخص محمد مهاجر. شیوه‌ی شروع (mode) هر بار فرق می‌کند تا پست‌ها شبیه هم نشوند."""
+    opening = OPEN_MODES[mode % len(OPEN_MODES)]
     prompt = ("""عنوان مقاله: %s
 
-متن مقاله:
+متن مقاله (فقط منبع ایده است؛ پست را از روی آن بازنویسی نکن):
 %s
 
-از روی همین مقاله یک «پست بلند راهبردی» برای کانال بنویس؛ اول‌شخص و با صدای محمد مهاجر (استراتژیست رشد کسب‌وکار)، صمیمی، روشن و کاربردی، برای مدیران و صاحبان کسب‌وکار ایرانی. این خلاصه‌ی مقاله نیست؛ یک نگاه و تجویز است و خواننده باید بعد از خواندن بداند چه کاری را از امروز عوض کند.
+تو محمد مهاجر هستی، استراتژیست رشد کسب‌وکار، و این پست را برای کانال خودت می‌نویسی. مثل یک مشاور باتجربه‌ای بنویس که دارد رو‌در‌رو با یک مدیر حرف می‌زند: اول‌شخص، طبیعی، حرفه‌ای و صمیمی؛ جمله‌های کوتاه و بلند را قاطی کن؛ از تجربه‌ی خودت در جلسه‌ها و پروژه‌ها، از برداشت‌های شخصی‌ات و از مشاهده‌هایت حرف بزن. لحن ماشینی، شعاری و کلیشه‌ای ممنوع است. این خلاصه‌ی مقاله نیست؛ یک نگاه و تجویز است و خواننده باید بداند از فردا چه چیزی را عوض کند.
+
+شیوه‌ی شروع پست در این بار: %s
+قالب‌های تکراری ممنوع‌اند: پاراگراف دوم را با عبارت ثابتی مثل «در کسب‌وکارهای ایرانی» شروع نکن؛ هر بار با چیز تازه‌ای وارد شو. عنوان بخش فهرست را هم هر بار متفاوت و طبیعی بنویس. هر تجویز باید مشخص و عملی باشد و دلیل و در صورت نیاز یک مثال کوتاه داشته باشد، نه توصیه‌ی کلی.
+این عبارت‌ها را به کار نبر: %s
+
 هر برچسب را در یک خط جدا و دقیقاً به این شکل بنویس:
 TITLE: عنوان کوتاه و جذاب پست (حداکثر ۹ کلمه)
-HOOK: ۲ تا ۳ جمله؛ یک سؤال یا مقایسه‌ی کنجکاوبرانگیز از دنیای کسب‌وکار
-CONTEXT: ۳ تا ۴ جمله؛ مسئله را در کسب‌وکارهای ایرانی توضیح بده
-LISTHEAD: یک سؤال کوتاه مثل «این مشکل در کسب‌وکار چه شکلی است؟»
+HOOK: شروع پست به همان شیوه‌ای که گفتم (۲ تا ۴ جمله)
+CONTEXT: ادامه‌ی همان شروع و باز کردن مسئله (۳ تا ۴ جمله)
+LISTHEAD: عنوان کوتاه فهرست نشانه‌ها یا نمونه‌ها (جمله‌ی خبری یا پرسشی، طبیعی)
 L1: عنوان کوتاه: توضیح یک جمله‌ای
 L2: ...
 L3: ...
 L4: ...
 L5: ...
-EXPLAIN: ۳ تا ۴ جمله که نشان دهد این نشانه‌ها چرا مهم‌اند
-RX1: یک تجویز مشخص و قابل‌اجرا (۲ تا ۴ جمله؛ اگر لازم شد با مثال «فرض کنید ...»)
+EXPLAIN: ۳ تا ۴ جمله که ریشه‌ی این نشانه‌ها را از نگاه یک استراتژیست باز کند
+RX1: یک تجویز مشخص و قابل‌اجرا (۲ تا ۴ جمله)
 RX2: ...
 RX3: ...
 RX4: ...
 RX5: ...
 CLOSE: ۲ جمله‌ی جمع‌بندی که با یک جمله‌ی ماندگار تمام شود
-قواعد: فقط فارسی؛ بدون ایموجی، بولد، هشتگ، لینک و شماره‌گذاری؛ هر عدد یا آمار فقط اگر در متن مقاله آمده؛ از خودت عدد نساز.""" % (title, text[:6000]))
-    for attempt in range(3):
-        try:
-            out = g.ask(prompt, 2200, "You write Persian channel posts in the first-person voice of Mohammad Mohajer, a business-growth strategist. Follow the requested labelled format exactly.", min_len=300)
-        except SystemExit:
-            return ""
-        d = parse_strategic(out)
-        ls = [k for k in d if re.match(r"^L\d$", k)]
-        rx = [k for k in d if re.match(r"^RX\d$", k)]
-        ok = (all(len(strip_emoji(d.get(k, ""))) >= 25 for k in STRAT_KEYS)
-              and 4 <= len(ls) <= 6 and 4 <= len(rx) <= 6
-              and all(len(strip_emoji(d[k])) >= 15 for k in ls) and all(len(strip_emoji(d[k])) >= 50 for k in rx))
-        post = build_strategic(d) if ok else ""
-        if post and 1400 <= len(post) <= 3500 and g.latin_ratio(post) <= 0.1:
-            return post
-        print("Strategic post attempt %d rejected (len=%d)." % (attempt + 1, len(post)))
-    return ""
+GROUP: دقیقاً یکی از این‌ها، مناسب‌ترین دسته برای پست: %s
+TOPIC: یک هشتگ موضوعی کوتاه (یک یا دو کلمه با زیرخط، مثل #مذاکره_فروش)
+قواعد: فقط فارسی؛ بدون ایموجی، بولد و لینک؛ هر عدد و آمار فقط اگر در متن مقاله آمده؛ از خودت عدد و آمار نساز؛ نام واقعی آدم یا شرکت نیاور.""" % (title, text[:6000], opening, "، ".join("«%s»" % x for x in BANNED), " ".join(GROUP_TAGS)))
+    old_model = g.MODEL
+    if POST_MODEL:
+        g.MODEL = POST_MODEL
+    try:
+        for attempt in range(3):
+            try:
+                out = g.ask(prompt, 2400, "You write Persian channel posts in the natural first-person voice of Mohammad Mohajer, a business-growth strategist. Follow the requested labelled format exactly and avoid clichés.", min_len=300)
+            except SystemExit:
+                return ""
+            d = parse_strategic(out)
+            ls = [k for k in d if re.match(r"^L\d$", k)]
+            rx = [k for k in d if re.match(r"^RX\d$", k)]
+            ok = (all(len(strip_emoji(d.get(k, ""))) >= 25 for k in STRAT_KEYS)
+                  and 4 <= len(ls) <= 6 and 4 <= len(rx) <= 6
+                  and all(len(strip_emoji(d[k])) >= 15 for k in ls) and all(len(strip_emoji(d[k])) >= 50 for k in rx))
+            post = build_strategic(d) if ok else ""
+            if post and any(b in post for b in BANNED):
+                print("Strategic post rejected: banned phrase.")
+                post = ""
+            if post and 1400 <= len(post) <= 3600 and g.latin_ratio(post) <= 0.1:
+                return post
+            print("Strategic post attempt %d rejected (len=%d)." % (attempt + 1, len(post)))
+        return ""
+    finally:
+        g.MODEL = old_model
 
 
 def finish_post(post, link):
@@ -790,7 +798,7 @@ def run_test_single(post_id):
     full = post_full(post_id)
     if not full:
         sys.exit("مقاله پیدا نشد.")
-    post = gen_strategic(full["title"], full["text"])
+    post = gen_strategic(full["title"], full["text"], post_id % len(OPEN_MODES))
     if not post:
         g.notify("🧪 آزمایش پست راهبردی: تولید متن موفق نبود؛ دوباره اجرا کنید.")
         return
@@ -841,7 +849,8 @@ def main_single(st, posts, force):
             if p["id"] in st["ids"]:
                 st["ids"].remove(p["id"])
         full = post_full(p["id"])
-        post = gen_strategic(p["title"], full["text"]) if full else ""
+        mode = (st.get("last_mode", -1) + 1 + (p["id"] % (len(OPEN_MODES) - 1))) % len(OPEN_MODES)   # هر بار با پست قبلی فرق می‌کند
+        post = gen_strategic(p["title"], full["text"], mode) if full else ""
         if not post:
             st["attempts"][key] = st["attempts"].get(key, 0) + 1
             print("Strategic post generation failed (attempt %d)." % st["attempts"][key])
@@ -850,6 +859,7 @@ def main_single(st, posts, force):
                 g.notify("⚠️ پست راهبردی مقاله‌ی «%s» سه بار تولید نشد و ارسال نشد. با FORCE_IDS=%s می‌توانید دوباره امتحان کنید." % (p["title"], p["id"]))
             save_state(st)
             return
+        st["last_mode"] = mode
         res, errs, _, _ = send_strategic(p, post)
         st["ids"].append(p["id"])
         if any(res.values()):
