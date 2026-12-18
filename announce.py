@@ -604,6 +604,8 @@ def in_quiet_hours(now=None):
 
 def log_run(st):
     """ثبت زمان هر اجرای زمان‌بندی‌شده؛ اگر گیت‌هاب اجراها را دیر می‌رساند (میانگین فاصله بیش از ۳۵ دقیقه به‌جای ۱۵)، یک‌بار در ۱۲ ساعت هشدار می‌دهد."""
+    if os.environ.get("LATENESS_WARN", "0").strip() != "1":     # پیش‌فرض خاموش: ثبت زمان اجراها فایل وضعیت را هر ۱۰ دقیقه تغییر می‌داد
+        return
     if os.environ.get("GITHUB_EVENT_NAME", "") not in ("schedule", "workflow_dispatch") or os.environ.get("FORCE_IDS", "").strip() or os.environ.get("TEST_FOLLOW_ID", "").strip():
         return
     now = int(time.time())
@@ -672,6 +674,39 @@ OPEN_MODES = [
 BANNED = ("در دنیای امروز", "امروزه", "در این پست", "به طور کلی", "نکته‌ی مهم", "همان‌طور که می‌دانید", "بدون شک", "در دنیای پررقابت", "نکات کلیدی")
 
 
+POSTED_SLUG = "mm-posted"
+
+
+def posted_tag_id(create=False):
+    """برچسب فنی mm-posted: بعد از ارسال روی خود مقاله ثبت می‌شود تا حتی اگر فایل وضعیت گیت‌هاب ذخیره نشد، پست تکراری نرود."""
+    try:
+        r = g.wp("GET", g.WP + "/wp-json/wp/v2/tags", tries=2, auth=g.AUTH, params={"slug": POSTED_SLUG, "_fields": "id"}, timeout=60)
+        if r.status_code == 200 and r.json():
+            return r.json()[0]["id"]
+        if create:
+            r = g.wp("POST", g.WP + "/wp-json/wp/v2/tags", tries=2, auth=g.AUTH, json={"name": POSTED_SLUG, "slug": POSTED_SLUG}, timeout=60)
+            if r.status_code in (200, 201):
+                return r.json()["id"]
+            if r.status_code == 400 and "term_id" in r.text:
+                return r.json()["data"]["term_id"]
+    except Exception as e:
+        print("posted tag error:", type(e).__name__)
+    return None
+
+
+def mark_posted(p):
+    tid = posted_tag_id(create=True)
+    if not tid:
+        print("Could not create the posted marker tag; relying on the state file only.")
+        return
+    try:
+        r = g.wp("POST", "%s/wp-json/wp/v2/posts/%s" % (g.WP, p["id"]), tries=3, auth=g.AUTH, timeout=90,
+                 json={"tags": list(p.get("tags") or []) + [tid]})
+        print("Posted marker: HTTP", r.status_code)
+    except Exception as e:
+        print("Posted marker failed:", type(e).__name__)
+
+
 def parse_strategic(text):
     """برچسب‌ها (TITLE: ، L1: ، RX1: ...) را از خروجی مدل جدا می‌کند؛ خط‌های ادامه به برچسب قبلی می‌چسبند."""
     d, cur = {}, None
@@ -711,65 +746,164 @@ def build_strategic(d):
     return "\n".join(out)
 
 
-def gen_strategic(title, text, mode=0):
-    """پست بلند راهبردی به زبان اول‌شخص محمد مهاجر. شیوه‌ی شروع (mode) هر بار فرق می‌کند تا پست‌ها شبیه هم نشوند."""
-    opening = OPEN_MODES[mode % len(OPEN_MODES)]
-    prompt = ("""عنوان مقاله: %s
+STYLE_GUIDE = """راهنمای لحن (مهم‌ترین بخش):
+- مثل یک استراتژیست رشد کسب‌وکار فکر کن، نه مثل یک نویسنده‌ی محتوا. محور حرف‌هایت «انتخاب‌ها و بده‌بستان‌ها»، «علت ریشه‌ای در برابر علامت»، «سیستم در برابر تلاش»، «منابع محدود»، «اندازه‌گیری» و «قاعده‌ی تصمیم» باشد.
+- هر پاراگراف باید یک ادعای مشخص، یک مکانیزم (چرا) یا یک قاعده‌ی «اگر ... آن‌گاه ...» داشته باشد؛ جمله‌ای که در هر پست دیگری هم می‌تواند بیاید، ممنوع است.
+- کلی‌گویی: «فروش مهم است و باید جدی گرفته شود.» ← مشخص: «بیشتر قراردادهایی که از دست می‌دهیم را ساعت اول جلسه نمی‌بازیم؛ قبل از ورود به اتاق باخته‌ایم، وقتی نمی‌دانستیم کجا باید بلند شویم و برویم.»
+- کلی‌گویی: «مشتری را بشناسید.» ← مشخص: «سه مشتری آخری را که نخریدند بردارید و فقط یک سؤال بپرسید: در آخرین لحظه چه چیزی شما را نگه داشت؟»
+- کلی‌گویی: «سیستم بسازید.» ← مشخص: «اگر برای یک کار سه بار توضیح دادید، دفعه‌ی چهارم باید یک برگه‌ی یک‌صفحه‌ای نوشته شود، نه یک توضیح دیگر.»
+- جمله‌ها را ساده و گفتاری-نوشتاری بنویس؛ کوتاه و بلند را قاطی کن؛ «من» را در جای درست بیاور (برداشت، تجربه، مشاهده)؛ صمیمی ولی قاطع."""
+BANNED = BANNED + ("مهم است که", "باید توجه کرد", "نقش مهمی", "یکی از مهم‌ترین", "به‌طور خلاصه", "نقش کلیدی")
+THESIS_KEYS = "THESIS|BELIEF|WHY|CASE|CONCEPT|TERM|RULE|TRADE|Q1|Q2|Q3"
 
-متن مقاله (فقط منبع ایده است؛ پست را از روی آن بازنویسی نکن):
+
+def parse_labeled(text, keys):
+    d, cur = {}, None
+    for line in str(text).replace("\r", "").splitlines():
+        m = re.match(r"^\s*(%s)\s*[:：]\s*(.*)$" % keys, line)
+        if m:
+            cur = m.group(1)
+            d[cur] = m.group(2).strip()
+        elif cur and line.strip():
+            d[cur] += " " + line.strip()
+    return d
+
+
+def _ask_model(model, prompt, max_tokens, min_len=150):
+    old = g.MODEL
+    if model:
+        g.MODEL = model
+    try:
+        return g.ask(prompt, max_tokens, "You are a senior business-growth strategist writing in Persian in the first person. Follow the requested labelled formats exactly and avoid clichés.", min_len=min_len)
+    except SystemExit:
+        return ""
+    finally:
+        g.MODEL = old
+
+
+def _valid_post(d):
+    ls = [k for k in d if re.match(r"^L\d$", k)]
+    rx = [k for k in d if re.match(r"^RX\d$", k)]
+    ok = (all(len(strip_emoji(d.get(k, ""))) >= 25 for k in STRAT_KEYS)
+          and 4 <= len(ls) <= 6 and 4 <= len(rx) <= 6
+          and all(len(strip_emoji(d[k])) >= 15 for k in ls) and all(len(strip_emoji(d[k])) >= 50 for k in rx))
+    post = build_strategic(d) if ok else ""
+    if post and any(b in post for b in BANNED):
+        print("Strategic post rejected: banned phrase.")
+        return ""
+    return post if (post and 1400 <= len(post) <= 3600 and g.latin_ratio(post) <= 0.1) else ""
+
+
+def _labeled(d):
+    order = ["TITLE", "HOOK", "CONTEXT", "LISTHEAD"] + sorted(k for k in d if re.match(r"^L\d$", k)) + ["EXPLAIN"] + \
+            sorted(k for k in d if re.match(r"^RX\d$", k)) + ["CLOSE", "GROUP", "TOPIC"]
+    return "\n".join("%s: %s" % (k, d[k]) for k in order if d.get(k))
+
+
+def gen_strategic(title, text, mode=0):
+    """سه مرحله: ۱) پیدا کردن ادعای مشخص و مکانیزم آن ۲) نوشتن پست از روی آن ۳) ویرایش سخت‌گیرانه‌ی جمله‌های کلی.
+    اگر POST_MODEL (مثلاً gpt-4o) تنظیم شده باشد اول با آن امتحان می‌شود و در صورت خطا با مدل عادی."""
+    opening = OPEN_MODES[mode % len(OPEN_MODES)]
+    models = []
+    for m in (POST_MODEL, g.MODEL):
+        if m not in models:
+            models.append(m)
+    for model in models:
+        # ---- مرحله ۱: ادعا و مکانیزم ----
+        th = {}
+        for _ in range(2):
+            out = _ask_model(model, """عنوان مقاله: %s
+
+متن مقاله (فقط منبع ایده):
 %s
 
-تو محمد مهاجر هستی، استراتژیست رشد کسب‌وکار، و این پست را برای کانال خودت می‌نویسی. مثل یک مشاور باتجربه‌ای بنویس که دارد رو‌در‌رو با یک مدیر حرف می‌زند: اول‌شخص، طبیعی، حرفه‌ای و صمیمی؛ جمله‌های کوتاه و بلند را قاطی کن؛ از تجربه‌ی خودت در جلسه‌ها و پروژه‌ها، از برداشت‌های شخصی‌ات و از مشاهده‌هایت حرف بزن. لحن ماشینی، شعاری و کلیشه‌ای ممنوع است. این خلاصه‌ی مقاله نیست؛ یک نگاه و تجویز است و خواننده باید بداند از فردا چه چیزی را عوض کند.
+تو یک استراتژیست ارشد رشد کسب‌وکار هستی. از دل این مقاله «یک ادعای مشخص و قابل‌بحث» استخراج کن که خود مقاله شاید صریح نگفته باشد؛ ادعایی که یک مدیر کم‌تجربه با آن مخالف یا از آن غافل است، نه یک جمله‌ی بدیهی.
+هر برچسب را در یک خط، دقیقاً به این شکل بنویس:
+THESIS: ادعای اصلی در یک جمله‌ی تیز
+BELIEF: باور رایجی که این ادعا آن را زیر سؤال می‌برد
+WHY: مکانیزم؛ چرا ادعا درست است (۲ جمله، از زاویه‌ی سیستم، اقتصاد تصمیم، منابع یا انگیزه)
+CASE: یک صحنه‌ی ترکیبی و باورپذیر از یک جلسه یا پروژه با جزئیات عملیاتی (۳ تا ۴ جمله؛ بدون نام آدم و شرکت و شهر و بدون عدد دقیق)
+CONCEPT: یک نام کوتاه و ماندگار یا استعاره برای این پدیده (۲ تا ۴ کلمه)
+TERM: یک اصطلاح تخصصی مرتبط با معادل انگلیسی در پرانتز و تعریف یک‌جمله‌ای
+RULE: یک قاعده‌ی تصمیم به شکل «اگر ... آن‌گاه ...»
+TRADE: یک بده‌بستان یا هزینه‌ی پنهان این تصمیم
+Q1: یک سؤال تشخیصی که یک استراتژیست از مدیر می‌پرسد
+Q2: ...
+Q3: ...
+فقط فارسی؛ عدد و آمار نساز.""" % (title, text[:6000]), 1100)
+            th = parse_labeled(out, THESIS_KEYS)
+            if all(len(th.get(k, "")) >= 20 for k in ("THESIS", "WHY", "CASE", "RULE", "CONCEPT")):
+                break
+            th = {}
+        if not th:
+            print("Thesis stage failed with model %s." % (model or "default"))
+            continue
+        # ---- مرحله ۲: نوشتن ----
+        draft_post, draft = "", {}
+        for _ in range(2):
+            out = _ask_model(model, """مواد خام پست (از یک استراتژیست ارشد):
+ادعا: %s
+باور رایج: %s
+مکانیزم: %s
+صحنه: %s
+نام مفهوم: %s
+اصطلاح تخصصی: %s
+قاعده‌ی تصمیم: %s
+بده‌بستان: %s
+سؤال‌های تشخیصی: %s | %s | %s
 
-شیوه‌ی شروع پست در این بار: %s
-قالب‌های تکراری ممنوع‌اند: پاراگراف دوم را با عبارت ثابتی مثل «در کسب‌وکارهای ایرانی» شروع نکن؛ هر بار با چیز تازه‌ای وارد شو. عنوان بخش فهرست را هم هر بار متفاوت و طبیعی بنویس. هر تجویز باید مشخص و عملی باشد و دلیل و در صورت نیاز یک مثال کوتاه داشته باشد، نه توصیه‌ی کلی.
-این عبارت‌ها را به کار نبر: %s
+تو محمد مهاجر هستی، استراتژیست رشد کسب‌وکار، و با همین مواد یک «پست بلند راهبردی» برای کانال خودت می‌نویسی. اول‌شخص، طبیعی، حرفه‌ای و صمیمی؛ مثل وقتی که رودررو با یک مدیر حرف می‌زنی. خلاصه‌ی مقاله نیست؛ یک نگاه و تجویز است.
+
+%s
+
+شیوه‌ی شروع این بار: %s
+پاراگراف دوم را با عبارت ثابت و تکراری شروع نکن. نام مفهوم را در متن به‌کار ببر و اصطلاح تخصصی را یک بار با معادل انگلیسی در پرانتز تعریف کن. در بخش تجویزها قاعده‌ی تصمیم و بده‌بستان را بیاور. این عبارت‌ها ممنوع‌اند: %s
 
 هر برچسب را در یک خط جدا و دقیقاً به این شکل بنویس:
-TITLE: عنوان کوتاه و جذاب پست (حداکثر ۹ کلمه)
-HOOK: شروع پست به همان شیوه‌ای که گفتم (۲ تا ۴ جمله)
-CONTEXT: ادامه‌ی همان شروع و باز کردن مسئله (۳ تا ۴ جمله)
-LISTHEAD: عنوان کوتاه فهرست نشانه‌ها یا نمونه‌ها (جمله‌ی خبری یا پرسشی، طبیعی)
+TITLE: عنوان کوتاه و جذاب (حداکثر ۹ کلمه)
+HOOK: شروع پست به شیوه‌ی گفته‌شده (۲ تا ۴ جمله)
+CONTEXT: ادامه و باز کردن مسئله و معرفی مفهوم (۳ تا ۴ جمله)
+LISTHEAD: عنوان کوتاه فهرست نشانه‌ها (خبری یا پرسشی)
 L1: عنوان کوتاه: توضیح یک جمله‌ای
 L2: ...
 L3: ...
 L4: ...
 L5: ...
-EXPLAIN: ۳ تا ۴ جمله که ریشه‌ی این نشانه‌ها را از نگاه یک استراتژیست باز کند
-RX1: یک تجویز مشخص و قابل‌اجرا (۲ تا ۴ جمله)
+EXPLAIN: ریشه‌ی ماجرا از نگاه استراتژیک (۳ تا ۴ جمله)
+RX1: یک تجویز مشخص (۲ تا ۴ جمله)
 RX2: ...
 RX3: ...
 RX4: ...
 RX5: ...
-CLOSE: ۲ جمله‌ی جمع‌بندی که با یک جمله‌ی ماندگار تمام شود
-GROUP: دقیقاً یکی از این‌ها، مناسب‌ترین دسته برای پست: %s
-TOPIC: یک هشتگ موضوعی کوتاه (یک یا دو کلمه با زیرخط، مثل #مذاکره_فروش)
-قواعد: فقط فارسی؛ بدون ایموجی، بولد و لینک؛ هر عدد و آمار فقط اگر در متن مقاله آمده؛ از خودت عدد و آمار نساز؛ نام واقعی آدم یا شرکت نیاور.""" % (title, text[:6000], opening, "، ".join("«%s»" % x for x in BANNED), " ".join(GROUP_TAGS)))
-    old_model = g.MODEL
-    if POST_MODEL:
-        g.MODEL = POST_MODEL
-    try:
-        for attempt in range(3):
-            try:
-                out = g.ask(prompt, 2400, "You write Persian channel posts in the natural first-person voice of Mohammad Mohajer, a business-growth strategist. Follow the requested labelled format exactly and avoid clichés.", min_len=300)
-            except SystemExit:
-                return ""
-            d = parse_strategic(out)
-            ls = [k for k in d if re.match(r"^L\d$", k)]
-            rx = [k for k in d if re.match(r"^RX\d$", k)]
-            ok = (all(len(strip_emoji(d.get(k, ""))) >= 25 for k in STRAT_KEYS)
-                  and 4 <= len(ls) <= 6 and 4 <= len(rx) <= 6
-                  and all(len(strip_emoji(d[k])) >= 15 for k in ls) and all(len(strip_emoji(d[k])) >= 50 for k in rx))
-            post = build_strategic(d) if ok else ""
-            if post and any(b in post for b in BANNED):
-                print("Strategic post rejected: banned phrase.")
-                post = ""
-            if post and 1400 <= len(post) <= 3600 and g.latin_ratio(post) <= 0.1:
-                return post
-            print("Strategic post attempt %d rejected (len=%d)." % (attempt + 1, len(post)))
-        return ""
-    finally:
-        g.MODEL = old_model
+CLOSE: ۲ جمله‌ی پایانی که با یک جمله‌ی ماندگار تمام شود
+GROUP: دقیقاً یکی از این‌ها: %s
+TOPIC: یک هشتگ موضوعی کوتاه با زیرخط (مثل #مذاکره_فروش)
+قواعد: فقط فارسی؛ بدون ایموجی، بولد و لینک؛ عدد و آمار و نام واقعی نیاور.""" % (
+                th.get("THESIS", ""), th.get("BELIEF", ""), th.get("WHY", ""), th.get("CASE", ""), th.get("CONCEPT", ""), th.get("TERM", ""),
+                th.get("RULE", ""), th.get("TRADE", ""), th.get("Q1", ""), th.get("Q2", ""), th.get("Q3", ""),
+                STYLE_GUIDE, opening, "، ".join("«%s»" % x for x in BANNED), " ".join(GROUP_TAGS)), 2500, 300)
+            draft = parse_strategic(out)
+            draft_post = _valid_post(draft)
+            if draft_post:
+                break
+            print("Draft rejected (len=%d)." % len(draft_post))
+        if not draft_post:
+            continue
+        # ---- مرحله ۳: ویراستار سخت‌گیر ----
+        out = _ask_model(model, """این پیش‌نویس پست یک استراتژیست رشد کسب‌وکار است:
+
+%s
+
+تو ویراستار سخت‌گیر او هستی. کارهای زیر را انجام بده:
+- هر جمله‌ی کلی، تعارفی یا قابل‌جابه‌جایی در هر پست دیگر را با جمله‌ای مشخص و مختص همین موضوع عوض کن.
+- فعل‌های مبهم و عبارت‌های «باید»، «لازم است»، «مهم است» را به یک کار مشخص تبدیل کن.
+- مطمئن شو هر تجویز یک دلیل یا یک مثال کوتاه دارد و لحن اول‌شخص و طبیعی است، نه شعاری.
+- معنای ادعاها را عوض نکن، عدد یا نام جدید اضافه نکن، طول کلی را بیش از ۱۰ درصد زیاد نکن.
+- این عبارت‌ها نباید بیایند: %s
+خروجی را با همان برچسب‌ها (TITLE تا TOPIC، هر برچسب در یک خط) بنویس، بدون هیچ توضیح اضافه.""" % (_labeled(draft), "، ".join("«%s»" % x for x in BANNED)), 2600, 300)
+        final = _valid_post(parse_strategic(out)) if out else ""
+        return final or draft_post
+    return ""
 
 
 def finish_post(post, link):
